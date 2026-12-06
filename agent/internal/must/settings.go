@@ -52,16 +52,22 @@ var Settings = []Setting{
 	{Reg: 20132, Key: "MaxCombineChargerCurrent", Name: "Макс. суммарный ток заряда", Group: "Заряд", Kind: "number", Coeff: 0.1, Unit: "А", Min: 1, Max: 80, Step: 1},
 
 	// Батарея: пороги переключения
-	{Reg: 20118, Key: "BatteryStopDischargingVoltage", Name: "Переход на сеть при напряжении ниже", Group: "Батарея: переключение", Kind: "number", Coeff: 0.1, Unit: "В", Min: 21, Max: 27, Step: 0.1},
-	{Reg: 20119, Key: "BatteryStopChargingVoltage", Name: "Возврат на батарею при напряжении выше", Group: "Батарея: переключение", Kind: "number", Coeff: 0.1, Unit: "В", Min: 22, Max: 29, Step: 0.1},
+	// menu programs per the owner's manual (docs/inverter_manual_notes.md): 20118 = 20, 20119 = 21 (SBU/SOL switch
+	// thresholds; 20119 does not stop charging — checked 01–05.12.2026)
+	{Reg: 20118, Key: "BatteryStopDischargingVoltage", Name: "Переход на сеть при напряжении ниже (программа 20)", Group: "Батарея: переключение", Kind: "number", Coeff: 0.1, Unit: "В", Min: 21, Max: 27, Step: 0.1},
+	{Reg: 20119, Key: "BatteryStopChargingVoltage", Name: "Возврат на батарею при напряжении выше (программа 21)", Group: "Батарея: переключение", Kind: "number", Coeff: 0.1, Unit: "В", Min: 22, Max: 29, Step: 0.1,
+		Note: "порог переключения для режимов SBU/SOL; на напряжение заряда не влияет"},
 	{Reg: 20127, Key: "InverterBatteryLowVoltage", Name: "Отключение инвертора (низкое напряжение)", Group: "Батарея: переключение", Kind: "number", Coeff: 0.1, Unit: "В", Min: 20, Max: 25, Step: 0.1},
 
 	// Батарея: параметры заряда
 	{Reg: 10110, Key: "BatteryType", Name: "Тип батареи", Group: "Батарея: параметры заряда", Kind: "select",
 		Options: []string{"", "Пользовательский", "Литиевая", "Свинцово-кислотная", "AGM", "Гелевая", "Залитая"},
 		Note: "смена типа может перезаписать напряжения заряда"},
-	{Reg: 10104, Key: "AbsorptionVoltage", Name: "Напряжение заряда (bulk/absorption)", Group: "Батарея: параметры заряда", Kind: "number", Coeff: 0.1, Unit: "В", Min: 25, Max: 29.2, Step: 0.1},
-	{Reg: 10103, Key: "FloatVoltage", Name: "Напряжение поддержания (float)", Group: "Батарея: параметры заряда", Kind: "number", Coeff: 0.1, Unit: "В", Min: 25, Max: 29.2, Step: 0.1},
+	// 10104/10103 have copies in 20123/20122; the display menu writes both, a Modbus write only the one register
+	{Reg: 10104, Key: "AbsorptionVoltage", Name: "Напряжение заряда C.V (программа 17)", Group: "Батарея: параметры заряда", Kind: "number", Coeff: 0.1, Unit: "В", Min: 25, Max: 29.2, Step: 0.1,
+		Note: "в инверторе две копии (10104 и 20123), отсюда меняется только 10104 — надёжнее менять с дисплея"},
+	{Reg: 10103, Key: "FloatVoltage", Name: "Напряжение поддержания float (программа 18)", Group: "Батарея: параметры заряда", Kind: "number", Coeff: 0.1, Unit: "В", Min: 25, Max: 29.2, Step: 0.1,
+		Note: "в инверторе две копии (10103 и 20122), отсюда меняется только 10103 — надёжнее менять с дисплея"},
 	{Reg: 10105, Key: "BatteryLowVoltage", Name: "Низкое напряжение батареи (контроллер)", Group: "Батарея: параметры заряда", Kind: "number", Coeff: 0.1, Unit: "В", Min: 17, Max: 25, Step: 0.1},
 	{Reg: 10111, Key: "BatteryAh", Name: "Ёмкость батареи", Group: "Батарея: параметры заряда", Kind: "number", Coeff: 1, Unit: "А·ч", Min: 1, Max: 900, Step: 1},
 	{Reg: 10118, Key: "BatteryEqualizationEnable", Name: "Выравнивающий заряд (для LiFePO4 обычно выкл.)", Group: "Батарея: параметры заряда", Kind: "switch"},

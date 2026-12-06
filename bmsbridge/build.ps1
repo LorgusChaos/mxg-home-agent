@@ -2,11 +2,21 @@
 # Needs JDK 17 and the Android SDK (build-tools 35+, platform android-36). Output: build\bmsbridge.apk
 $ErrorActionPreference = 'Continue' # native tools print notes to stderr; failures are caught via $LASTEXITCODE
 $root = $PSScriptRoot
-$sdk = "$env:LOCALAPPDATA\Android\Sdk"
+# SDK: $env:ANDROID_HOME, then C:\Tools\android-sdk (portable: build-tools + one platform unzipped there), then the
+# Android Studio default. JDK: $env:JAVA_HOME, then C:\Tools\jdk-17, else java/javac from PATH.
+$sdk = $env:ANDROID_HOME
+if (-not $sdk -and (Test-Path 'C:\Tools\android-sdk')) { $sdk = 'C:\Tools\android-sdk' }
+if (-not $sdk) { $sdk = "$env:LOCALAPPDATA\Android\Sdk" }
+$jdk = $env:JAVA_HOME
+if (-not $jdk -and (Test-Path 'C:\Tools\jdk-17\bin\javac.exe')) { $jdk = 'C:\Tools\jdk-17' }
+if ($jdk) { $env:JAVA_HOME = $jdk; $env:PATH = "$jdk\bin;$env:PATH" }
 $bt = Get-ChildItem "$sdk\build-tools" | Where-Object { $_.Name -notmatch 'rc' } | Sort-Object Name -Descending | Select-Object -First 1
 $bt = $bt.FullName
 $jar = (Get-ChildItem "$sdk\platforms" | Sort-Object Name -Descending | Select-Object -First 1).FullName + '\android.jar'
-$out = Join-Path $root 'build'
+# Work in a local temp folder: on a network share (the router's SMB disk) updating base.apk in place breaks the zip
+# ("Number of entries expected in End Of Central Directory..."). The finished apk is copied to build\ at the end.
+$out = Join-Path $env:TEMP 'bmsbridge-build'
+$final = Join-Path $root 'build'
 Remove-Item $out -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force "$out\classes", "$out\dex" | Out-Null
 
@@ -47,4 +57,6 @@ if (-not (Test-Path $ks)) {
 & "$bt\apksigner.bat" sign --ks $ks --ks-pass "pass:$pw" --key-pass "pass:$pw" --out "$out\bmsbridge.apk" "$out\aligned.apk"
 if ($LASTEXITCODE) { throw 'apksigner failed' }
 & "$bt\apksigner.bat" verify --print-certs "$out\bmsbridge.apk" | Select-Object -First 2
-Get-Item "$out\bmsbridge.apk" | Select-Object Name, Length
+New-Item -ItemType Directory -Force $final | Out-Null
+Copy-Item "$out\bmsbridge.apk" (Join-Path $final 'bmsbridge.apk') -Force
+Get-Item (Join-Path $final 'bmsbridge.apk') | Select-Object Name, Length

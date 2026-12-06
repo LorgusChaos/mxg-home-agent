@@ -5,10 +5,13 @@ package main
 import (
 	"fmt"
 	"log"
+	"math"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
+	"mxg/internal/coulomb"
 	"mxg/internal/jkbms"
 	"mxg/internal/rules"
 )
@@ -38,6 +41,7 @@ func (a *agent) pollBMS(now time.Time) {
 		return
 	}
 	lastBMSFrame = t
+	a.snapshotBMSSettings()
 	c, err := jkbms.DecodeCellInfo(f)
 	if err != nil {
 		log.Printf("bms decode: %v", err)
@@ -49,7 +53,21 @@ func (a *agent) pollBMS(now time.Time) {
 	a.mu.Lock()
 	first := a.bmsTime.IsZero()
 	a.bms, a.bmsTime = c, now
+	// the agent's own charge counter (internal/coulomb): grid presence from a fresh inverter reading
+	grid := a.last.GridV > 150 && now.Sub(a.last.Time) < time.Minute
+	cevs := a.counter.Update(coulomb.Reading{Time: now, Current: c.Current, PackV: c.Voltage, CellMin: c.CellMin,
+		BMSAh: c.RemainingAh, Grid: grid})
+	if len(cevs) > 0 || now.Sub(a.counterAt) >= time.Minute {
+		if err := a.counter.Save(filepath.Join(a.dir, "counter.json")); err != nil {
+			log.Printf("counter.json: %v", err)
+		}
+		a.counterAt = now
+	}
 	a.mu.Unlock()
+	for _, e := range cevs {
+		// calibrations go to the journal; a corrected capacity is worth a message
+		a.notify([]rules.Event{{Time: now, Kind: "counter_" + e.Kind, Notify: e.Kind == "capacity", Text: "🧮 " + e.Text}})
+	}
 	if first {
 		if df, _, err := jkbms.ReadFrame(jkbms.BridgeDir, 0x03); err == nil {
 			if d, err := jkbms.DecodeDeviceInfo(df); err == nil {
@@ -73,9 +91,20 @@ func (a *agent) pollBMS(now time.Time) {
 func (a *agent) bmsStatus() string {
 	a.mu.Lock()
 	c, t := a.bms, a.bmsTime
+	cs, cp := a.counter.State(), a.counter.Percent()
 	a.mu.Unlock()
+	counter := ""
+	if cs.Ah >= 0 && !math.IsNaN(cp) {
+		cal := cs.CalTime
+		if len(cal) >= 16 {
+			cal = cal[8:10] + "." + cal[5:7] + " " + cal[11:16]
+		}
+		kind := map[string]string{"top": "100 %", "bottom": "0 %", "bms": "старт от BMS"}[cs.CalKind]
+		counter = fmt.Sprintf("🧮 Счётчик агента: %.0f%%, %.0f/%.0f А·ч (калибровка %s %s) — может отличаться от BMS\n",
+			cp, cs.Ah, cs.CapacityAh, kind, cal)
+	}
 	if t.IsZero() {
-		return "🔋 BMS: данных нет\n"
+		return "🔋 BMS: данных нет\n" + counter
 	}
 	age := ""
 	if time.Since(t) > time.Minute {
@@ -92,5 +121,5 @@ func (a *agent) bmsStatus() string {
 	return fmt.Sprintf("🔋 BMS: %d%%, %.0f/%.0f А·ч, %+.1f А (%+.0f Вт), %.2f В%s\n"+
 		"   ячейки %.3f–%.3f В (Δ %.0f мВ)%s, %.0f/%.0f °C, MOS %.0f °C, циклов %d, SOH %d%%%s\n",
 		c.SOC, c.RemainingAh, c.CapacityAh, c.Current, c.Power, c.Voltage, age,
-		c.CellMin, c.CellMax, c.CellDelta*1000, bal, c.Temp1, c.Temp2, c.TempMOS, c.Cycles, c.SOH, errs)
+		c.CellMin, c.CellMax, c.CellDelta*1000, bal, c.Temp1, c.Temp2, c.TempMOS, c.Cycles, c.SOH, errs) + counter
 }

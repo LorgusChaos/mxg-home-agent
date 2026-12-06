@@ -1,9 +1,12 @@
-// mxgview is the PC-side viewer: it copies the agent's CSV files from the box over adb and serves a local page
+// mxgview is the PC-side viewer: it copies the agent's CSV files from the box (over the agent's HTTP channel,
+// internal/fileapi, with adb as the fallback) and serves a local page
 // (http://localhost:8787) with charts, a table, daily summaries and the event log. Nothing leaves the PC.
 //
-//	mxgview [-box IP:5555] [-data DIR] [-port 8787] [-nosync] [-nobrowser]
+//	mxgview [-box IP:5555] [-data DIR] [-port 8787] [-nosync] [-nobrowser] [-stay]
 //
-// The box address comes from -box or the MXG_BOX environment variable (e.g. set in view.bat).
+// Normally it runs as portable\MXG.exe (see portable.go): adb, data\ and mxg.ini next to the exe, the page opens by
+// itself, a second start opens the same page, and the program exits 5 min after the page was closed (or by «Выход»).
+// The box address comes from -box, MXG_BOX, mxg.ini, or the page (Настройки → Адрес приставки).
 package main
 
 import (
@@ -28,18 +31,22 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"mxg/internal/fileapi"
 )
 
 //go:embed web
 var webFS embed.FS
 
 var (
-	box      = flag.String("box", os.Getenv("MXG_BOX"), "adb address of the box, IP:5555 (default: $MXG_BOX)")
-	dataDir  = flag.String("data", "", "local data folder (default: data/ in the project root, two levels above the exe)")
+	box      = flag.String("box", os.Getenv("MXG_BOX"), "adb address of the box, IP:5555 (default: $MXG_BOX, then mxg.ini)")
+	dataDir  = flag.String("data", "", "local data folder (default: data\\ next to the exe in portable mode, else data\\ in the project root)")
 	port     = flag.Int("port", 8787, "local http port")
 	noSync   = flag.Bool("nosync", false, "do not pull from the box")
 	noBrowse = flag.Bool("nobrowser", false, "do not open the browser")
+	stay     = flag.Bool("stay", false, "keep running when the page is closed (no idle exit)")
 )
 
 // ---------- sync over adb ----------
@@ -54,16 +61,16 @@ type syncState struct {
 
 var st syncState
 
-var remoteFile = regexp.MustCompile(`^((data|bms)-\d{4}-\d{2}-\d{2}(\.v\d+)?\.csv|events\.csv|settings\.json)$`)
+var remoteFile = regexp.MustCompile(`^((data|bms)-\d{4}-\d{2}-\d{2}(\.v\d+)?\.csv|events\.csv|settings\.json|bms_settings\.json|counter\.json)$`)
 
 func adb(ctx context.Context, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "adb", args...)
+	cmd := exec.CommandContext(ctx, adbPath, args...)
 	hideWindow(cmd)
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
 
-// syncOnce pulls changed files (size differs) from /data/mxg.
+// syncOnce brings changed files (size differs) over from /data/mxg.
 func syncOnce() {
 	st.mu.Lock()
 	if st.running {
@@ -82,18 +89,166 @@ func syncOnce() {
 	log.Printf("sync: %s", msg)
 }
 
-func doSync() (string, bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
-	defer cancel()
-	devs, _ := adb(ctx, "devices")
-	if !strings.Contains(devs, *box+"\tdevice") {
-		adb(ctx, "connect", *box)
+// appendOnly are the files the agent only ever appends to. They are fetched from the local size onwards
+// (tail -c over exec-out), not pulled whole: the box's Wi-Fi gives ~20 KB/s through adb, and re-pulling
+// today's 1.5 MB CSVs every pass did not fit the time limit by the evening. A transfer cut short keeps
+// whatever whole lines arrived, and the next pass continues from there.
+var appendOnly = regexp.MustCompile(`^((data|bms)-\d{4}-\d{2}-\d{2}(\.v\d+)?\.csv|events\.csv)$`)
+
+type remoteEntry struct {
+	box, name  string
+	size, need int64
+}
+
+// fileTimeout gives each transfer its own time limit, assuming no better than 8 KB/s.
+func fileTimeout(n int64) time.Duration {
+	d := 30*time.Second + time.Duration(n/8192)*time.Second
+	if d > 10*time.Minute {
+		d = 10 * time.Minute
 	}
-	out, err := adb(ctx, "-s", *box, "shell", "ls -l /data/mxg/")
+	return d
+}
+
+// doSync uses the agent's HTTP channel when the token is known and the agent answers, adb otherwise.
+func doSync() (string, bool) {
+	bx := boxAddr()
+	if bx == "" {
+		return "адрес приставки не задан (Настройки → Адрес приставки)", false
+	}
+	// the copy on the network disk first: history comes over the LAN, the box is asked only for the fresh tail
+	if replicaPath() != "" {
+		n, err := syncReplica()
+		if err != nil {
+			setReplicaMsg("диск: " + err.Error())
+			log.Printf("replica: %v", err)
+		} else {
+			setReplicaMsg(fmt.Sprintf("диск: обновлено файлов %d", n))
+		}
+	}
+	if c := apiClient(); c != nil {
+		msg, ok, err := syncHTTP(c)
+		if err != nil { // one quick retry: the box's Wi-Fi drops for seconds at a time
+			time.Sleep(3 * time.Second)
+			msg, ok, err = syncHTTP(c)
+		}
+		if err == nil {
+			setChannel("HTTP")
+			lastHTTPOK.Store(time.Now().Unix())
+			return msg, ok
+		}
+		// HTTP worked a moment ago: it is the link, not the channel. Falling back to adb then only adds sessions
+		// that the box's adbd watchdog kills again, so wait for the next pass instead.
+		if time.Since(time.Unix(lastHTTPOK.Load(), 0)) < 15*time.Minute {
+			log.Printf("http sync: %v (next pass)", err)
+			return "приставка не отвечает (HTTP): " + shortErr(err), false
+		}
+		log.Printf("http sync: %v — trying adb", err)
+	}
+	msg, ok := syncADB(bx)
+	if ok {
+		setChannel("adb")
+	}
+	return msg, ok
+}
+
+var lastHTTPOK atomic.Int64 // unix seconds of the last good HTTP sync
+
+func shortErr(err error) string {
+	s := err.Error()
+	if strings.Contains(s, "timeout") {
+		return "нет ответа"
+	}
+	if strings.Contains(s, "refused") {
+		return "агент не слушает порт (старая версия агента?)"
+	}
+	return firstLineOf(s)
+}
+
+// syncHTTP: list, then per file append the missing whole lines (or fetch settings.json whole). An error means
+// the channel itself failed (agent unreachable, wrong token), so the caller falls back to adb.
+func syncHTTP(c *fileapi.Client) (string, bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	list, err := c.Files(ctx)
+	cancel()
+	if err != nil {
+		return "", false, err
+	}
+	var todo []remoteEntry
+	for _, f := range list {
+		if !remoteFile.MatchString(f.Name) {
+			continue
+		}
+		var have int64 = -1
+		if fi, err := os.Stat(filepath.Join(*dataDir, f.Name)); err == nil {
+			have = fi.Size()
+		}
+		if have == f.Size {
+			continue
+		}
+		need := f.Size
+		if appendOnly.MatchString(f.Name) && have >= 0 && have < f.Size {
+			need = f.Size - have
+		}
+		todo = append(todo, remoteEntry{"", f.Name, f.Size, need})
+	}
+	sort.Slice(todo, func(i, j int) bool { return todo[i].need < todo[j].need })
+	pulled, failed := 0, 0
+	for _, e := range todo {
+		local := filepath.Join(*dataDir, e.name)
+		ctx, cancel := context.WithTimeout(context.Background(), fileTimeout(e.need))
+		var err error
+		if appendOnly.MatchString(e.name) {
+			os.Remove(local + ".part")
+			_, err = c.AppendTail(ctx, e.name, local)
+		} else {
+			err = c.FetchWhole(ctx, e.name, local)
+		}
+		cancel()
+		if err != nil {
+			failed++
+			log.Printf("http pull %s: %v", e.name, err)
+			continue
+		}
+		pulled++
+	}
+	if failed > 0 {
+		return fmt.Sprintf("обновлено файлов: %d, ошибок: %d (HTTP)", pulled, failed), false, nil
+	}
+	return fmt.Sprintf("обновлено файлов: %d (HTTP)", pulled), true, nil
+}
+
+// syncADB is the original channel, kept as the fallback and for the first token fetch.
+func syncADB(bx string) (string, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	devs, _ := adb(ctx, "devices")
+	if !strings.Contains(devs, bx+"\tdevice") {
+		// An "offline" transport never recovers by itself: "adb connect" only answers "already connected" and the
+		// sync stays dead (28.11: box rebooted / Wi-Fi dropped, adbd restarted by the box's watchdog). Drop it first.
+		if strings.Contains(devs, bx+"\toffline") {
+			adb(ctx, "disconnect", bx)
+		}
+		adb(ctx, "connect", bx)
+	}
+	out, err := adb(ctx, "-s", bx, "shell", "ls -l /data/mxg/")
 	if err != nil || strings.Contains(out, "error") {
+		cancel()
 		return "приставка недоступна: " + strings.TrimSpace(firstLineOf(out)), false
 	}
-	pulled, failed := 0, 0
+	if apiToken() == "" { // agent 0.5+: take the HTTP token once, then the next pass goes over HTTP
+		if cfg, err := adb(ctx, "-s", bx, "shell", "cat /data/mxg/config.json"); err == nil {
+			var c struct {
+				Token string `json:"http_token"`
+				Port  int    `json:"http_port"`
+			}
+			if json.Unmarshal([]byte(strings.TrimSpace(cfg)), &c) == nil && c.Token != "" {
+				setAPI(c.Token, c.Port)
+				saveINI()
+				log.Printf("http token taken from the box (port %d)", c.Port)
+			}
+		}
+	}
+	cancel()
+	var todo []remoteEntry
 	for _, line := range strings.Split(out, "\n") {
 		f := strings.Fields(strings.TrimSpace(line))
 		if len(f) < 6 {
@@ -107,27 +262,142 @@ func doSync() (string, bool) {
 		if err != nil {
 			continue
 		}
-		local := filepath.Join(*dataDir, name)
-		if fi, err := os.Stat(local); err == nil && fi.Size() == size {
+		var have int64 = -1
+		if fi, err := os.Stat(filepath.Join(*dataDir, name)); err == nil {
+			have = fi.Size()
+		}
+		if have == size {
 			continue
 		}
-		tmp := local + ".part"
-		if o, err := adb(ctx, "-s", *box, "pull", "/data/mxg/"+name, tmp); err != nil {
+		need := size
+		if appendOnly.MatchString(name) && have >= 0 && have < size {
+			need = size - have
+		}
+		todo = append(todo, remoteEntry{bx, name, size, need})
+	}
+	// small updates first, so one slow big file does not hold back the rest
+	sort.Slice(todo, func(i, j int) bool { return todo[i].need < todo[j].need })
+
+	pulled, failed := 0, 0
+	for _, e := range todo {
+		var err error
+		if appendOnly.MatchString(e.name) {
+			err = fetchTail(e)
+		} else {
+			err = fetchWhole(e)
+		}
+		if err != nil {
 			failed++
-			log.Printf("pull %s: %v %s", name, err, firstLineOf(o))
-			os.Remove(tmp)
+			log.Printf("pull %s: %v", e.name, err)
 			continue
-		}
-		if err := os.Rename(tmp, local); err != nil {
-			os.Remove(local)
-			os.Rename(tmp, local)
 		}
 		pulled++
 	}
 	if failed > 0 {
-		return fmt.Sprintf("обновлено файлов: %d, ошибок: %d", pulled, failed), false
+		return fmt.Sprintf("обновлено файлов: %d, ошибок: %d (adb)", pulled, failed), false
 	}
-	return fmt.Sprintf("обновлено файлов: %d", pulled), true
+	return fmt.Sprintf("обновлено файлов: %d (adb)", pulled), true
+}
+
+// fetchTail appends to the local copy what the box has beyond it. Only whole lines are written, so the
+// viewer never reads half a record and the next pass starts on a line boundary. If the local copy is longer
+// than the box's file, the file was rewritten there and is fetched again from the start.
+func fetchTail(e remoteEntry) error {
+	local := filepath.Join(*dataDir, e.name)
+	os.Remove(local + ".part") // left by older versions that pulled whole files
+	var off int64
+	if fi, err := os.Stat(local); err == nil && fi.Size() <= e.size {
+		off = fi.Size()
+	}
+	flags := os.O_CREATE | os.O_WRONLY | os.O_APPEND
+	if off == 0 {
+		flags |= os.O_TRUNC
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), fileTimeout(e.size-off))
+	defer cancel()
+	cmd := exec.CommandContext(ctx, adbPath, "-s", e.box, "exec-out",
+		fmt.Sprintf("tail -c +%d /data/mxg/%s", off+1, e.name))
+	hideWindow(cmd)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	pipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	fh, err := os.OpenFile(local, flags, 0644)
+	if err != nil {
+		cmd.Process.Kill()
+		cmd.Wait()
+		return err
+	}
+	var pending []byte
+	var wrote int64
+	buf := make([]byte, 32*1024)
+	var werr error
+	for {
+		n, rerr := pipe.Read(buf)
+		if n > 0 {
+			pending = append(pending, buf[:n]...)
+			if i := lastNewline(pending); i >= 0 {
+				if _, werr = fh.Write(pending[:i+1]); werr != nil {
+					break
+				}
+				wrote += int64(i + 1)
+				pending = append(pending[:0], pending[i+1:]...)
+			}
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	fh.Close()
+	if werr != nil {
+		cmd.Process.Kill()
+		cmd.Wait()
+		return werr
+	}
+	waitErr := cmd.Wait()
+	if msg := strings.TrimSpace(firstLineOf(stderr.String())); msg != "" && wrote == 0 {
+		return fmt.Errorf("%s", msg)
+	}
+	if ctx.Err() != nil {
+		return fmt.Errorf("не успел за %v, получено %d из %d байт (продолжу в следующий раз)",
+			fileTimeout(e.size-off), wrote, e.size-off)
+	}
+	if waitErr != nil && wrote == 0 {
+		return waitErr
+	}
+	return nil
+}
+
+func lastNewline(b []byte) int {
+	for i := len(b) - 1; i >= 0; i-- {
+		if b[i] == '\n' {
+			return i
+		}
+	}
+	return -1
+}
+
+// fetchWhole pulls a file that is rewritten in place (settings.json) into .part and swaps it in.
+func fetchWhole(e remoteEntry) error {
+	local := filepath.Join(*dataDir, e.name)
+	tmp := local + ".part"
+	os.Remove(tmp)
+	ctx, cancel := context.WithTimeout(context.Background(), fileTimeout(e.size))
+	defer cancel()
+	if o, err := adb(ctx, "-s", e.box, "pull", "/data/mxg/"+e.name, tmp); err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("%v %s", err, firstLineOf(o))
+	}
+	if err := os.Rename(tmp, local); err != nil {
+		os.Remove(local)
+		return os.Rename(tmp, local)
+	}
+	return nil
 }
 
 func firstLineOf(s string) string {
@@ -585,25 +855,36 @@ func rangeParams(r *http.Request) (string, string) {
 
 func main() {
 	flag.Parse()
-	if *dataDir == "" {
-		exe, _ := os.Executable()
-		*dataDir = filepath.Clean(filepath.Join(filepath.Dir(exe), "..", "..", "data"))
+	setupPaths()
+
+	// one copy only: if the port answers as this viewer, just open its page
+	addr := fmt.Sprintf("127.0.0.1:%d", *port) // local only
+	url := "http://" + addr + "/"
+	if alreadyRunning(addr) {
+		if !*noBrowse {
+			openBrowser(url)
+		}
+		return
 	}
 	if err := os.MkdirAll(*dataDir, 0755); err != nil {
-		log.Fatal(err)
-	}
-	if *box == "" && !*noSync {
-		fmt.Fprintln(os.Stderr, "box address not set: use -box IP:5555 or set MXG_BOX (see view.bat)")
-		*noSync = true
+		fatalBox("Не удалось создать папку данных:\n" + *dataDir + "\n\n" + err.Error())
 	}
 	logPath := filepath.Join(*dataDir, "mxgview.log")
 	if fi, err := os.Stat(logPath); err == nil && fi.Size() > 1<<20 {
 		os.Rename(logPath, logPath+".1")
 	}
 	if lf, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644); err == nil {
-		log.SetOutput(io.MultiWriter(os.Stderr, lf))
+		log.SetOutput(io.MultiWriter(lf, os.Stderr)) // file first: without a console stderr writes fail
 	}
-	log.Printf("mxgview start, data folder: %s", *dataDir)
+	log.Printf("mxgview start, data folder: %s, adb: %s, box: %s, portable: %v", *dataDir, adbPath, boxAddr(), portable)
+
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		fatalBox(fmt.Sprintf("Порт %d занят другой программой.\nУкажите другой порт в mxg.ini (port=...).\n\n%v", *port, err))
+	}
+	ownAdb = !adbServerUp()
+	lastPing.Store(time.Now().Unix())
+	go idleWatch()
 
 	if !*noSync {
 		go func() {
@@ -670,7 +951,8 @@ func main() {
 			return t.Format("15:04:05")
 		}
 		writeJSON(w, map[string]any{"running": st.running, "last": f(st.last), "last_ok": f(st.lastOK),
-			"msg": st.msg, "sync": !*noSync, "data": *dataDir})
+			"msg": st.msg, "sync": !*noSync, "data": *dataDir, "box": boxAddr(), "channel": channel(),
+			"replica": replicaPath(), "replica_msg": replicaMsg()})
 	})
 	mux.HandleFunc("/api/sync", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -683,16 +965,15 @@ func main() {
 
 	registerSettingsAPI(mux)
 	registerExportAPI(mux)
+	registerEnergyAPI(mux)
+	registerLifetimeAPI(mux)
+	registerExtensions(mux)
 
-	addr := fmt.Sprintf("127.0.0.1:%d", *port) // local only
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		log.Fatalf("listen %s: %v (уже запущен?)", addr, err)
-	}
-	url := "http://" + addr + "/"
 	log.Printf("open %s", url)
 	if !*noBrowse {
 		openBrowser(url)
 	}
-	log.Fatal(http.Serve(ln, guard(mux)))
+	err = http.Serve(ln, guard(mux))
+	log.Printf("http: %v", err)
+	quit("сервер остановился")
 }

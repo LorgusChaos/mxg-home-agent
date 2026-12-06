@@ -4,8 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Инвертор Must</title>
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/uplot@1.6.30/dist/uPlot.min.css">
-<script src="https://cdn.jsdelivr.net/npm/uplot@1.6.30/dist/uPlot.iife.min.js"></script>
+<!-- uPlot 1.6.30 (MIT) is bundled: the page must work without internet, e.g. during a blackout -->
+<link rel="stylesheet" href="vendor/uPlot.min.css">
+<script src="vendor/uPlot.iife.min.js"></script>
 <style>
 :root {
   --bg: #f6f7f9; --panel: #ffffff; --text: #1d2330; --muted: #677085; --line: #e3e6ec; --accent: #2f6fde;
@@ -54,11 +55,23 @@ td:first-child, th:first-child { text-align: left; }
 .sgroup { margin: 14px 0 6px; font-weight: 600; }
 .srow { display: grid; grid-template-columns: minmax(200px, 2fr) minmax(120px, 1fr) minmax(160px, 1.3fr) auto;
   gap: 8px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.brow { display: grid; grid-template-columns: minmax(200px, 2fr) minmax(120px, 1fr) minmax(160px, 1.3fr) auto;
+  gap: 8px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.brow .help, .brow .res { grid-column: 1 / -1; font-size: 12px; }
+.brow .help { color: var(--muted); }
+@media (max-width: 640px) { .brow { grid-template-columns: 1fr 1fr; } }
 .srow .note { grid-column: 1 / -1; font-size: 12px; color: var(--warn); }
 .srow .res { grid-column: 1 / -1; font-size: 12px; }
 .srow input[type=number], .srow select { width: 100%; }
 @media (max-width: 640px) { .srow { grid-template-columns: 1fr 1fr; } }
 @media (max-width: 640px) { header { padding: 8px; } main, nav { padding-left: 8px; padding-right: 8px; } }
+#banner { margin: 10px 16px 0; padding: 10px 12px; border: 1px solid var(--warn); border-radius: 8px; background: var(--panel); }
+#banner[hidden] { display: none; }
+.boxcfg { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 8px 0 12px; border-bottom: 1px solid var(--line); margin-bottom: 8px; }
+#zoomReset { position: fixed; right: 16px; bottom: 16px; z-index: 6; padding: 8px 14px; background: var(--accent);
+  color: #fff; border-color: var(--accent); box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25); }
+#zoomReset[hidden] { display: none; }
+#closed { max-width: 560px; margin: 15vh auto; padding: 24px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
 </style>
 </head>
 <body>
@@ -79,11 +92,14 @@ td:first-child, th:first-child { text-align: left; }
     <label class="muted"><input type="checkbox" id="auto" checked> обновлять каждую минуту</label>
     <button id="syncBtn" title="Забрать свежие данные с приставки">⟳ С приставки</button>
     <span id="sync"></span>
+    <button id="quitBtn" title="Закрыть программу. Она и сама закроется через 5 мин после закрытия этой страницы">Выход</button>
   </div>
 </header>
+<div id="banner" hidden></div>
 <nav id="tabs">
   <button data-t="charts" class="on">Графики</button>
   <button data-t="table">Таблица</button>
+  <button data-t="energy">Энергия</button>
   <button data-t="summary">Сводка по дням</button>
   <button data-t="events">События</button>
   <button data-t="settings">Настройки</button>
@@ -93,6 +109,7 @@ td:first-child, th:first-child { text-align: left; }
     <div class="cards" id="cards"></div>
     <div id="charts"></div>
     <div class="muted" id="chartNote"></div>
+    <button id="zoomReset" hidden title="Вернуть весь период (или двойной щелчок по графику)">⤢ Сбросить масштаб</button>
   </div>
   <div class="panel" id="p-table" hidden>
     <div class="pager">
@@ -107,6 +124,10 @@ td:first-child, th:first-child { text-align: left; }
     </div>
     <div class="tw"><table id="tbl"></table></div>
   </div>
+  <div class="panel" id="p-energy" hidden>
+    <div class="cards" id="enCards"></div>
+    <div id="enBody"></div>
+  </div>
   <div class="panel" id="p-summary" hidden>
     <div class="pager">
       <b>Экспорт для ИИ</b> за выбранный период, шаг:
@@ -120,6 +141,22 @@ td:first-child, th:first-child { text-align: left; }
       Отключение — сетевое напряжение ниже 150 В.</p></div>
   <div class="panel" id="p-events" hidden><div class="tw"><table id="ev"></table></div></div>
   <div class="panel" id="p-settings" hidden>
+    <div class="boxcfg">
+      <b>Адрес приставки:</b>
+      <input type="text" id="boxAddr" placeholder="192.168.1.10:5555" style="width:14em">
+      <button id="boxSave">Сохранить</button>
+      <span id="boxInfo" class="muted"></span>
+    </div>
+    <div class="sgroup" style="font-size:15px">BMS (JK)</div>
+    <div class="pager">
+      <button id="bmsRefresh">⟳ Перечитать с BMS</button>
+      <span id="bmsInfo" class="muted"></span>
+    </div>
+    <p class="muted">Запись идёт через мост на приставке по тому же Bluetooth — отключать мост не нужно. Агент проверяет
+      значение по своему списку и пределам, записывает и перечитывает настройки из BMS; о каждом изменении — сообщение
+      в Telegram. Защиты ячеек и токи только показываются.</p>
+    <div id="bmsList"></div>
+    <div class="sgroup" style="font-size:15px">Инвертор</div>
     <div class="pager">
       <button id="setRefresh">⟳ Перечитать с инвертора</button>
       <span id="setInfo" class="muted"></span>
@@ -209,10 +246,17 @@ function makePlot(el, title, t, series, bands, axes) {
   const h = document.createElement("div"); h.className = "chart";
   h.innerHTML = `<h3>${title}</h3>`; el.appendChild(h);
   const data = [t, ...series.map((s) => s.data)];
+  // "24 ч": the x range must be given whole. With min alone uPlot leaves the scale empty (min/max null) and draws
+  // nothing — the 24-hour charts were blank (30.11.2026).
+  const xs = { time: true };
+  if (state.xmin != null && t.length) {
+    const lo = state.xmin; // zooming in still works: a range inside [lo, …] is kept as asked
+    xs.range = (u, min, max) => { const a = Math.max(min ?? lo, lo); return [a, Math.max(max ?? a + 60, a + 60)]; };
+  }
   const opts = {
     width, height: 220,
     cursor: { sync: { key: "mxg" } },
-    scales: { x: { time: true, min: state.xmin ?? undefined }, y: {}, y2: {} },
+    scales: { x: xs, y: {}, y2: {} },
     axes: [
       { stroke: css("--muted"), grid: { stroke: css("--line") },
         values: (u, splits) => {
@@ -228,8 +272,9 @@ function makePlot(el, title, t, series, bands, axes) {
     ],
     series: [{ value: (u, v) => v == null ? "—" : fmtT(v) },
       ...series.map((s) => ({ label: s.label, stroke: s.raw ? s.color : css(s.color), width: 1.5, scale: s.y2 ? "y2" : "y",
+        ...(s.dash ? { dash: s.dash } : {}),
         value: (u, v) => v == null ? "—" : v.toFixed(s.dec ?? 1) }))],
-    hooks: { drawClear: [(u) => {
+    hooks: { setScale: [(u, key) => { if (key === "x") updateZoomBtn(); }], drawClear: [(u) => {
       const ctx = u.ctx; ctx.save(); ctx.fillStyle = css("--out");
       for (const [a, b] of bands) {
         const x0 = u.valToPos(a, "x", true), x1 = u.valToPos(b, "x", true);
@@ -241,9 +286,30 @@ function makePlot(el, title, t, series, bands, axes) {
   plots.push(new uPlot(opts, data, h));
 }
 
+// zoom: select a stretch with the mouse to zoom in; back with a double click or the «Сбросить масштаб» button,
+// which shows only while the charts are zoomed in
+function fullRange(u) {
+  const t = u.data[0];
+  if (!t || !t.length) return null;
+  return [state.xmin != null ? Math.max(t[0], state.xmin) : t[0], t[t.length - 1]];
+}
+function updateZoomBtn() {
+  const u = plots[0], r = u && fullRange(u);
+  const zoomed = !!r && u.scales.x.min != null && (u.scales.x.min > r[0] + 30 || u.scales.x.max < r[1] - 30);
+  $("#zoomReset").hidden = !zoomed || state.tab !== "charts";
+}
+function resetZoom() {
+  plots.forEach((p) => p.setData(p.data, true)); // true: scales back to the whole period
+  updateZoomBtn();
+}
+
 function card(k, v, cls = "") { return `<div class="card"><div class="k">${k}</div><div class="v ${cls}">${v}</div></div>`; }
 
 function renderCharts(d, bm) {
+  // keep a zoom across the minute refresh of the same period; a new period starts unzoomed
+  const u0 = plots[0], key = `${state.range}|${state.from}|${state.to}`;
+  const keepZoom = u0 && !$("#zoomReset").hidden && state.zoomKey === key ? [u0.scales.x.min, u0.scales.x.max] : null;
+  state.zoomKey = key;
   plots.forEach((p) => p.destroy()); plots = [];
   const el = $("#charts"); el.innerHTML = "";
   const t = d.t, c = d.cols;
@@ -255,7 +321,9 @@ function renderCharts(d, bm) {
   const hasBms = bm && bm.t && bm.t.length;
   const bi = hasBms ? bm.t.length - 1 : -1, B = (k) => hasBms && bm.cols[k] ? bm.cols[k][bi] : null;
   const battCard = hasBms
-    ? card("Батарея (BMS)", `${num(B("soc"), 0)}% · ${num(B("remaining_ah"), 0)} А·ч · ${B("current") > 0 ? "+" : ""}${num(B("current"), 1)} А`,
+    ? card("Батарея (BMS)", `${num(B("soc"), 0)}% · ${num(B("remaining_ah"), 0)} А·ч` +
+        (B("remaining_ah") != null && B("voltage") ? ` ≈ ${kwh(B("remaining_ah") * B("voltage") / 1000)} кВт·ч` : "") +
+        ` · ${B("current") > 0 ? "+" : ""}${num(B("current"), 1)} А`,
         B("soc") != null && B("soc") <= 20 ? "bad" : "")
     : card("Батарея", `${num(L("batt_v"), 2)} В · ≈${num(L("soc_est"), 0)}%`);
   $("#cards").innerHTML =
@@ -266,8 +334,20 @@ function renderCharts(d, bm) {
       B("cell_delta") >= 0.05 ? "warn" : "") : "") +
     card("Нагрузка", `${num(L("load_w"), 0)} Вт`) +
     card("Панели", `${num(L("pv_w"), 0)} Вт`) +
-    card("Без света за период", `${Math.round(outMin)} мин`, outMin > 0 ? "warn" : "") +
+    card("Без света за период", dur(outMin), outMin > 0 ? "warn" : "") +
     card("Обновлено", fmtT(t[i]).slice(11));
+  // the agent's own charge counter (internal/coulomb): calibrated at the inverter's charge stop, may differ from the BMS
+  fetch("/api/counter", { cache: "no-store" }).then((r) => r.ok ? r.json() : null).then((c) => {
+    if (!c || !c.state || c.state.ah < 0) return;
+    const s = c.state, cal = { top: "100 %", bottom: "0 %", bms: "старт от BMS" }[s.cal_kind] || s.cal_kind;
+    const v = B("voltage");
+    const div = document.createElement("div");
+    div.innerHTML = card("Заряд — счётчик агента (может отличаться от BMS)",
+      `${Math.round(c.percent)}% · ${Math.round(s.ah)} А·ч` + (v ? ` ≈ ${kwh(s.ah * v / 1000)} кВт·ч` : ""));
+    const el2 = div.firstElementChild;
+    el2.title = `калибровка: ${cal}, ${s.cal_time}; ёмкость ${Math.round(s.capacity_ah)} А·ч; 100 % ставится, когда инвертор закончил заряд`;
+    $("#cards").insertBefore(el2, $("#cards").children[3] || null);
+  }).catch(() => {});
   if (hasBms) {
     makePlot(el, "Батарея (BMS): заряд и ток", bm.t, [
       { label: "Ток, А (+ заряд)", data: bm.cols.current, color: "--c1", dec: 1 },
@@ -277,7 +357,9 @@ function renderCharts(d, bm) {
       const v = bm.cols["c" + k];
       if (v && v.some((x) => x != null && x > 0)) cells.push({ label: "Я" + k, data: v, color: `hsl(${(k - 1) * 45}, 65%, 50%)`, dec: 3, raw: true });
     }
-    cells.push({ label: "Δ, мВ", data: (bm.cols.cell_delta || []).map((x) => x == null ? null : x * 1000), color: "--c5", y2: true, dec: 0 });
+    // Δ is grey and dashed: in red it looked exactly like cell 1 (hue 0) and was taken for a "strange cell 1" (30.11)
+    cells.push({ label: "Δ (разброс), мВ", data: (bm.cols.cell_delta || []).map((x) => x == null ? null : x * 1000), color: "--muted",
+      y2: true, dec: 0, dash: [6, 4] });
     makePlot(el, "Ячейки (BMS)", bm.t, cells, bands, ["В", "мВ"]);
   }
   makePlot(el, "Батарея (инвертор)", t, [
@@ -297,7 +379,10 @@ function renderCharts(d, bm) {
     { label: "Радиатор DC", data: c.temp_dc, color: "--c4", dec: 0 },
     { label: "Контроллер", data: c.temp_chg, color: "--c3", dec: 0 }], bands, ["°C"]);
   $("#chartNote").textContent = `Точка = ${d.step} с (среднее; для сети — минимум, чтобы короткие отключения были видны). ` +
-    "Красные полосы — отключения света. Процент заряда — грубая оценка по напряжению.";
+    "Красные полосы — отключения света. Процент заряда — грубая оценка по напряжению. " +
+    "Приближение: выделите участок мышью; обратно — двойной щелчок по графику или кнопка «Сбросить масштаб».";
+  if (keepZoom) plots.forEach((p) => p.setScale("x", { min: keepZoom[0], max: keepZoom[1] })); // survive the minute refresh
+  updateZoomBtn();
 }
 
 // ---------- table ----------
@@ -343,13 +428,13 @@ function downloadCSV() {
 // ---------- summary / events ----------
 async function loadSummary() {
   const rows = await api(`/api/summary?from=${state.from}&to=${state.to}`);
-  let h = "<thead><tr><th>День</th><th>Без света, мин</th><th>Отключений</th><th>Заряд BMS мин–макс, %</th>" +
+  let h = "<thead><tr><th>День</th><th>Без света</th><th>Отключений</th><th>Заряд BMS мин–макс, %</th>" +
     "<th>Разряд / заряд BMS, А·ч</th><th>Δ ячеек макс, мВ</th><th>Батарея мин–макс, В</th>" +
     "<th>Нагрузка ср/макс, Вт</th><th>Панели макс, Вт</th><th>Темп. макс, °C</th>" +
     "<th>Нагрузка, кВт·ч</th><th>Из сети, кВт·ч</th><th>Панели, кВт·ч</th><th>Разряд бат., кВт·ч</th>" +
     "<th>Заряд от сети, кВт·ч</th><th>Записей</th></tr></thead><tbody>";
   for (const r of (rows || []).slice().reverse()) {
-    h += `<tr><td>${r.day}</td><td class="${r.outage_min > 0 ? "warn" : ""}">${r.outage_min}</td><td>${r.outages}</td>` +
+    h += `<tr><td>${r.day}</td><td class="${r.outage_min > 0 ? "warn" : ""}">${r.outage_min > 0 ? dur(r.outage_min) : "—"}</td><td>${r.outages}</td>` +
       `<td>${num(r.soc_min, 0)} – ${num(r.soc_max, 0)}</td><td>${num(r.ah_out, 1)} / ${num(r.ah_in, 1)}</td>` +
       `<td>${r.delta_max == null ? "—" : num(r.delta_max * 1000, 0)}</td>` +
       `<td>${num(r.batt_min, 2)} – ${num(r.batt_max, 2)}</td><td>${num(r.load_avg, 0)} / ${num(r.load_max, 0)}</td>` +
@@ -366,6 +451,116 @@ async function loadEvents() {
     h += `<tr><td>${e.time}</td><td>${e.kind}</td><td>${e.notified ? "да" : "нет"}</td><td class="evtext">${esc(e.text)}</td></tr>`;
   if (!rows || !rows.length) h += '<tr><td colspan="4" class="muted">Событий за период нет.</td></tr>';
   $("#ev").innerHTML = h + "</tbody>";
+}
+
+// ---------- energy ----------
+const kwh = (x) => x == null ? "—" : Number(x).toFixed(x >= 10 ? 1 : 2);
+const pc = (a, b) => (b == null || b < 0.05 || a == null) ? null : a / b * 100;
+const pcs = (x) => x == null ? "—" : x.toFixed(1) + " %";
+// "3д 10ч 48м": round to whole minutes first (no "23 ч 60 мин"), then split into days/hours/minutes;
+// zero parts are left out ("2ч", "1д 5м")
+function dur(min) {
+  if (min == null || isNaN(min)) return "—";
+  let m = Math.round(min);
+  if (m <= 0) return "0м";
+  const d = Math.floor(m / 1440); m -= d * 1440;
+  const h = Math.floor(m / 60); m -= h * 60;
+  const p = [];
+  if (d) p.push(`${d}д`);
+  if (h) p.push(`${h}ч`);
+  if (m) p.push(`${m}м`);
+  return p.join(" ");
+}
+const hrs = (h) => h == null ? "—" : dur(h * 60);
+const avgW = (e, h) => (h == null || h < 0.05) ? "—" : Math.round(e / h * 1000) + " Вт";
+function row2(k, v, note = "") { return `<tr><td>${k}</td><td><b>${v}</b></td><td class="evtext muted">${note}</td></tr>`; }
+async function loadEnergy() {
+  const e = await api(`/api/energy?from=${state.from}&to=${state.to}`);
+  const b = e.battery, g = e.grid, m = e.inv || {}, md = e.model || {};
+  const invEff = m.avg_eff ?? null, chgEff = pc(g.bms_in, g.grid_in);
+  const chain = invEff != null && chgEff != null ? invEff * chgEff / 100 : null;
+  const chgLoss = g.grid_in - g.bms_in;
+  const days = Math.max(1, (e.days || []).length);
+  const w = (x) => x == null ? "—" : Math.round(x) + " Вт";
+  const hasExt = b.ext_hours > 0.05;
+  $("#enCards").innerHTML =
+    card("Нагрузка от батареи (счётчик инвертора)", `${kwh(b.c_load)} кВт·ч`) +
+    card("Средняя нагрузка (от батареи)", avgW(b.load, b.paired_hours)) +
+    card("Батарея отдала / приняла (BMS)", `${kwh(e.bms_out_total)} / ${kwh(e.bms_in_total)} кВт·ч`) +
+    card("Из сети на зарядку", `${kwh(g.grid_in)} кВт·ч`) +
+    card("Холостой ход инвертора", w(m.idle_w)) +
+    card("КПД преобразования", pcs(m.conv_eff), m.conv_eff != null && m.conv_eff < 85 ? "warn" : "") +
+    card("КПД зарядки", pcs(chgEff), chgEff != null && chgEff < 75 ? "warn" : "") +
+    card("Сеть → батарея → нагрузка", pcs(chain)) +
+    (hasExt ? card("Внешний источник отдал ≈", `${kwh(b.ext_gross ?? b.bms_in)} кВт·ч`) : "");
+  const formula = md.idle_w != null && md.conv_eff != null ?
+    `батарея ≈ ${Math.round(md.idle_w)} Вт + нагрузка × ${(100 / md.conv_eff).toFixed(3)}` : null;
+  const dE = e.ah_start != null && e.ah_end != null ? (e.ah_end - e.ah_start) * e.v_avg / 1000 : null;
+  const ahNet = e.ah_in_total - e.ah_out_total;
+  const ahDelta = e.ah_start != null && e.ah_end != null ? e.ah_end - e.ah_start : null;
+  let h = `<h3>Работа от батареи (отключения) — ${hrs(b.hours)}</h3><div class="tw"><table>` +
+    row2("Батарея отдала (BMS)", `${kwh(b.bms_out)} кВт·ч`, `${Math.round(b.ah_out)} А·ч`) +
+    row2("Нагрузка получила", `${kwh(b.load)} кВт·ч`, `интеграл мощности нагрузки; счётчик инвертора: ${kwh(b.c_load)} кВт·ч (шаг 0,1)`) +
+    row2("Выход инвертора", `${kwh(b.inv_out)} кВт·ч`, "интеграл активной мощности инвертора (поле не сверено с дисплеем)") +
+    row2("<b>Модель инвертора</b>", formula ?? "—", formula ?
+      `подбор по данным ${md.from} — ${md.to} (последние ≤30 дней, не только выбранный период): ${dur(md.minutes)} чистого разряда ` +
+      `(без сети и без внешнего заряда), R² ${num(md.r2, 2)}` :
+      `не подбирается: нужно хотя бы 30 минут чистого разряда при нагрузке от 300 Вт`) +
+    row2("Холостой ход", w(m.idle_w), `сколько инвертор берёт сам при нулевой нагрузке, по ${dur(m.minutes)} чистого разряда выбранного периода; ` +
+      `по всем данным — ${w(md.idle_w)}`) +
+    row2("КПД преобразования", pcs(m.conv_eff), "сколько ватт батареи уходит на каждый ватт нагрузки сверх холостого хода") +
+    row2("Средний КПД за период", pcs(invEff), m.avg_load_w == null ? "" :
+      `нагрузка / отдано батареей по тем же минутам; при средней нагрузке ${w(m.avg_load_w)} потери ${w(m.avg_loss_w)} — ` +
+      `зависит от того, чем нагружали, поэтому сравнивать дни лучше по двум строкам выше`) +
+    row2("Инвертор «видит» батарею", `${kwh(b.batt_inv)} кВт·ч`, `его оценка ${pcs(pc(b.batt_inv, b.bms_out))} от данных BMS (на малой нагрузке сильно завышает); разряд по счётчику инвертора ${kwh(b.c_discharge)} кВт·ч`) +
+    row2("Внешний заряд (без сети)", `${kwh(b.bms_in)} кВт·ч`, hasExt ?
+      `${Math.round(b.ah_in)} А·ч за ${hrs(b.ext_hours)} — чистый прирост батареи от внешнего источника (аккумулятор, генератор) в обход инвертора` : "не было") +
+    (hasExt ? row2("Внешний источник отдал ≈", `${kwh(b.ext_gross)} кВт·ч`, b.ext_gross == null ? "нужна модель инвертора" :
+      `прирост ${kwh(b.bms_in)} + расход инвертора в те же часы ≈ ${kwh(b.ext_inv_est)} кВт·ч (по модели)`) : "") +
+    `</table></div>`;
+  if (m.bands && m.bands.length) {
+    h += `<h3>КПД по нагрузке</h3><div class="tw"><table><thead><tr><th>Нагрузка, Вт</th><th>Минут</th><th>Средняя нагрузка</th>` +
+      `<th>От батареи</th><th>КПД</th><th>Потери</th></tr></thead><tbody>`;
+    for (const x of m.bands)
+      h += `<tr><td>${x.from}–${x.to || "…"}</td><td>${dur(x.minutes)}</td><td>${w(x.load_w)}</td><td>${w(x.batt_w)}</td>` +
+        `<td>${pcs(x.eff)}</td><td>${w(x.loss_w)}</td></tr>`;
+    h += `</tbody></table></div>`;
+  }
+  h += `<h3>Работа от сети — ${hrs(g.hours)}</h3><div class="tw"><table>` +
+    row2("Из сети на зарядку", `${kwh(g.grid_in)} кВт·ч`, `интеграл мощности сети на зарядное; счётчики инвертора: из сети ${kwh(g.c_buy)}, заряд от сети ${kwh(g.c_grid_charge)} кВт·ч`) +
+    row2("Батарея приняла (BMS)", `${kwh(g.bms_in)} кВт·ч`, `${Math.round(g.ah_in)} А·ч`) +
+    row2("<b>КПД зарядки</b>", pcs(chgEff), "принято батареей / взято из сети на зарядку") +
+    row2("Потери зарядки", `${kwh(chgLoss)} кВт·ч`, `в среднем ${avgW(chgLoss, g.paired_hours)} за время работы от сети`) +
+    row2("Потребление дома при наличии сети", "не измеряется", "в режиме байпаса нагрузка идёт через реле мимо измерителей инвертора; для учёта нужен отдельный счётчик") +
+    `</table></div>`;
+  h += `<h3>Батарея (BMS)</h3><div class="tw"><table>` +
+    row2("Заряд", `${num(e.soc_start, 0)} % → ${num(e.soc_end, 0)} %`, "") +
+    row2("Запас", `${num(e.ah_start, 1)} → ${num(e.ah_end, 1)} А·ч`, dE == null ? "" : `изменение ${dE >= 0 ? "+" : ""}${kwh(dE)} кВт·ч при средн. ${num(e.v_avg, 2)} В`) +
+    row2("Отдано / принято всего", `${kwh(e.bms_out_total)} / ${kwh(e.bms_in_total)} кВт·ч`, e.unpaired_bms_in + e.unpaired_bms_out > 0.01 ?
+      `из них без данных инвертора (перерывы связи): ${kwh(e.unpaired_bms_out)} / ${kwh(e.unpaired_bms_in)} кВт·ч за ${hrs(e.unpaired_hours)} — в КПД не входят` : "") +
+    row2("Баланс по А·ч", `${ahNet >= 0 ? "+" : ""}${Math.round(ahNet)} А·ч`,
+      `принято ${Math.round(e.ah_in_total)} − отдано ${Math.round(e.ah_out_total)} А·ч; изменение запаса по BMS ` +
+      (ahDelta == null ? "—" : `${ahDelta >= 0 ? "+" : ""}${Math.round(ahDelta)} А·ч`) + " (сверка точности учёта)") +
+    `</table></div>`;
+  h += `<h3>По дням</h3><div class="tw"><table><thead><tr><th>День</th><th>От батареи</th><th>От сети</th>` +
+    `<th>Нагрузка, кВт·ч</th><th>Батарея отдала</th><th>Холостой ход</th><th>Средний КПД</th>` +
+    `<th>Из сети на заряд</th><th>Батарея приняла</th><th>КПД зарядки</th><th>Внешний источник</th></tr></thead><tbody>`;
+  for (const d of (e.days || []).slice().reverse()) {
+    const ext = d.ext_hours > 0.05;
+    h += `<tr><td>${d.day}</td><td>${hrs(d.batt_hours)}</td><td>${hrs(d.grid_hours)}</td><td>${kwh(d.load)}</td>` +
+      `<td>${kwh(d.bms_out)}</td><td>${w(d.idle_w)}</td>` +
+      `<td title="${d.inv_minutes ? "по " + dur(d.inv_minutes) + " чистого разряда" : ""}">${pcs(d.inv_eff)}</td>` +
+      `<td>${kwh(d.grid_in)}</td><td>${kwh(d.bms_in)}</td><td>${pcs(d.chg_eff)}</td>` +
+      `<td>${ext ? `≈${kwh(d.ext_gross ?? d.ext_in)} <span class="muted">(+${kwh(d.ext_in)} в батарею, ${hrs(d.ext_hours)})</span>` : "—"}</td></tr>`;
+  }
+  h += `</tbody></table></div><p class="muted">Среднее потребление от батареи: ${kwh(b.c_load / days)} кВт·ч в сутки за ${days} дн. ` +
+    `Инвертор описан двумя числами: холостой ход (свой постоянный расход) и КПД преобразования; они подбираются по «чистым» минутам — ` +
+    `инвертор от батареи, BMS всю минуту показывает разряд (нет сети и внешнего заряда). КПД преобразования надёжно подбирается только по периоду с разной нагрузкой, ` +
+    `поэтому по дням показан холостой ход при КПД преобразования всего периода (нужно ≥30 чистых минут, иначе «—»): если он растёт — инвертор стал тратить больше. ` +
+    `Средний КПД зависит от нагрузки: при 15 Вт он ~30 %, при 1 кВт ~90 % у того же инвертора. ` +
+    `«Внешний источник» = прирост батареи + расход инвертора в те же часы по модели всего периода. ` +
+    `Счётчики инвертора шагают по 0,1 кВт·ч и на коротких периодах неточны. «Сеть → батарея → нагрузка» = КПД зарядки × средний КПД инвертора.</p>`;
+  $("#enBody").innerHTML = h;
 }
 
 // ---------- settings ----------
@@ -412,7 +607,7 @@ async function loadSettings(force) {
       (d.note ? `<div class="note">⚠ ${d.note}</div>` : "") + `<div class="res"></div></div>`;
   }
   $("#setList").innerHTML = h;
-  for (const row of document.querySelectorAll(".srow")) {
+  for (const row of $("#setList").querySelectorAll(".srow")) {
     const d = s.defs.find((x) => x.key === row.dataset.key);
     row.querySelector(".apply").onclick = () => applySetting(d, vals[d.key], row);
   }
@@ -444,6 +639,70 @@ async function applySetting(d, cur, row) {
   } catch (e) { res.className = "res bad"; res.textContent = "Ошибка: " + e; }
   settingsBusy = false;
 }
+// ---------- BMS settings ----------
+const bmsDirty = new Set();
+document.addEventListener("input", (e) => { const r = e.target.closest && e.target.closest(".brow"); if (r) bmsDirty.add(r.dataset.bkey); });
+async function loadBMS(force) {
+  if (!force && bmsDirty.size) return;
+  if (force) bmsDirty.clear();
+  const s = await api("/api/bms_settings");
+  const snap = s.snapshot;
+  $("#bmsInfo").textContent = snap ? `настройки из BMS: ${snap.time}` : (s.error || "");
+  if (!snap) { $("#bmsList").innerHTML = ""; return; }
+  const fmt = (d, v) => v == null ? "—" : `${Number(v).toFixed(d.dec)} ${d.unit}`;
+  let h = "";
+  for (const d of s.defs) {
+    const v = snap.values[d.key];
+    h += `<div class="brow" data-bkey="${d.key}"><div>${d.name}</div><div><b>${fmt(d, v)}</b></div>` +
+      `<div><input type="text" inputmode="decimal" value="${v == null ? "" : Number(v).toFixed(d.dec)}" style="width:7em"> ` +
+      `<span class="muted">${d.min}…${d.max} ${d.unit}</span></div><div><button class="apply">Записать</button></div>` +
+      `<div class="help">${d.help}</div><div class="res"></div></div>`;
+  }
+  h += `<div class="tw" style="margin-top:8px"><table><thead><tr><th>Только чтение</th><th>Значение</th></tr></thead><tbody>` +
+    (snap.readonly || []).map((r) => `<tr><td>${r.name}</td><td>${Number(r.value).toFixed(r.dec)} ${r.unit}</td></tr>`).join("") +
+    `<tr><td>Ключи заряда / разряда / балансировщик</td><td>${snap.charge ? "вкл" : "выкл"} / ${snap.discharge ? "вкл" : "выкл"} / ${snap.balancer ? "вкл" : "выкл"}</td></tr>` +
+    `</tbody></table></div>`;
+  $("#bmsList").innerHTML = h;
+  for (const row of $("#bmsList").querySelectorAll(".brow")) {
+    const d = s.defs.find((x) => x.key === row.dataset.bkey);
+    row.querySelector(".apply").onclick = () => applyBMS(d, snap.values[d.key], row);
+  }
+}
+async function applyBMS(d, cur, row) {
+  const res = row.querySelector(".res");
+  if (settingsBusy) { res.className = "res warn"; res.textContent = "Подождите, предыдущая команда ещё выполняется."; return; }
+  const v = Number(String(row.querySelector("input").value).trim().replace(",", "."));
+  if (Number.isNaN(v)) { res.className = "res bad"; res.textContent = "Не понял число. Пример: 3.40 или 3,40"; return; }
+  if (v < d.min - 1e-9 || v > d.max + 1e-9) { res.className = "res bad"; res.textContent = `Допустимо ${d.min}…${d.max} ${d.unit}`; return; }
+  if (cur != null && Math.abs(v - cur) < 0.5 / d.factor) { res.className = "res muted"; res.textContent = "Значение не изменилось — сначала введите новое."; return; }
+  res.className = "res";
+  res.innerHTML = `Записать в BMS: <b>${Number(cur).toFixed(d.dec)}</b> → <b>${v.toFixed(d.dec)} ${d.unit}</b>? ` +
+    `<button class="yes">Подтвердить</button> <button class="no">Отмена</button>`;
+  const ok = await new Promise((resolve) => {
+    res.querySelector(".yes").onclick = () => resolve(true);
+    res.querySelector(".no").onclick = () => resolve(false);
+  });
+  if (!ok) { res.className = "res muted"; res.textContent = "Отменено."; return; }
+  settingsBusy = true;
+  res.className = "res muted"; res.textContent = "Записываю через мост и перечитываю из BMS (до минуты)…";
+  try {
+    const r = await post("/api/bms_settings/set", { key: d.key, value: v });
+    if (r.ok) {
+      bmsDirty.delete(d.key); await loadBMS(true);
+      const nr = $("#bmsList").querySelector(`.brow[data-bkey="${d.key}"] .res`);
+      if (nr) { nr.className = "res ok"; nr.textContent = r.text || "Готово."; }
+    } else { res.className = "res bad"; res.textContent = "Ошибка: " + (r.error || "неизвестно"); }
+  } catch (e) { res.className = "res bad"; res.textContent = "Ошибка: " + e; }
+  settingsBusy = false;
+}
+$("#bmsRefresh").onclick = async () => {
+  if (settingsBusy) return;
+  settingsBusy = true; $("#bmsInfo").textContent = "запрашиваю настройки у BMS…";
+  try { const r = await post("/api/bms_settings/refresh"); if (!r.ok) $("#bmsInfo").textContent = "Ошибка: " + (r.error || ""); else await loadBMS(true); }
+  catch (e) { $("#bmsInfo").textContent = "Ошибка: " + e; }
+  settingsBusy = false;
+};
+
 $("#setRefresh").onclick = async () => {
   if (settingsBusy) return;
   settingsBusy = true; $("#setInfo").textContent = "читаю с инвертора…";
@@ -462,27 +721,87 @@ async function refresh() {
     }
     if (state.tab === "table") await loadTable();
     if (state.tab === "summary") await loadSummary();
+    if (state.tab === "energy") await loadEnergy();
     if (state.tab === "events") await loadEvents();
-    if (state.tab === "settings" && !settingsBusy) await loadSettings();
+    if (state.tab === "settings" && !settingsBusy) { loadBoxCfg(); await loadBMS().catch(() => {}); await loadSettings(); }
+    if (extTabs[state.tab]) await extTabs[state.tab]();
   } catch (e) { console.error(e); }
   try {
     const s = await api("/api/status");
     $("#sync").textContent = !s.sync ? "синхронизация выключена" :
       s.running ? "синхронизация…" : `синхр. ${s.last || "—"}: ${s.msg || ""}`;
-  } catch (e) { $("#sync").textContent = "сервер не отвечает"; }
+    showBanner(!s.box ? `Не задан адрес приставки. Откройте вкладку «Настройки» → «Адрес приставки» (например 192.168.1.10:5555).` : "");
+  } catch (e) {
+    $("#sync").textContent = "программа не отвечает";
+    showBanner("Программа не отвечает — скорее всего, она закрыта (сама закрывается через 5 мин после закрытия страницы). " +
+      "Запустите <b>MXG.exe</b> снова — страница откроется сама.");
+  }
 }
+function showBanner(html) { const b = $("#banner"); b.innerHTML = html; b.hidden = !html; }
+
+// ---------- lifetime: the program exits 5 min after the last ping, or by «Выход» ----------
+const ping = () => fetch("/api/ping", { cache: "no-store" }).catch(() => {});
+setInterval(ping, 30000); ping();
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { ping(); refresh(); } });
+$("#quitBtn").onclick = async () => {
+  try { await fetch("/api/quit", { method: "POST", headers: { "X-Mxg": "1" } }); } catch (e) {}
+  document.body.innerHTML = `<div id="closed"><h2>Программа закрыта</h2>
+    <p>Эту вкладку можно закрыть. Данные продолжают копиться на приставке и докачаются при следующем запуске.</p>
+    <p class="muted">Запуск снова — <b>MXG.exe</b>.</p></div>`;
+};
+
+// ---------- box address ----------
+async function loadBoxCfg() {
+  try {
+    const c = await api("/api/config");
+    if (document.activeElement !== $("#boxAddr")) $("#boxAddr").value = c.box || "";
+    $("#boxInfo").textContent = c.portable ? `хранится в ${c.ini}` : "задаётся в box.txt / MXG_BOX; здесь — до перезапуска";
+  } catch (e) {}
+}
+$("#boxSave").onclick = async () => {
+  $("#boxInfo").textContent = "сохраняю…";
+  try {
+    const r = await post("/api/config", { box: $("#boxAddr").value });
+    if (r.ok) { $("#boxAddr").value = r.box; $("#boxInfo").className = "ok"; $("#boxInfo").textContent = `сохранено: ${r.box}, синхронизация запущена`; setTimeout(refresh, 15000); }
+    else { $("#boxInfo").className = "bad"; $("#boxInfo").textContent = r.error || "ошибка"; }
+  } catch (e) { $("#boxInfo").className = "bad"; $("#boxInfo").textContent = "ошибка: " + e; }
+};
+loadBoxCfg();
 
 document.querySelectorAll("#ranges button").forEach((b) => b.onclick = () => { setRange(b.dataset.r); refresh(); });
 $("#apply").onclick = () => {
   state.from = $("#from").value; state.to = $("#to").value; state.xmin = null; state.range = "custom";
   document.querySelectorAll("#ranges button").forEach((b) => b.classList.remove("on")); refresh();
 };
-document.querySelectorAll("#tabs button").forEach((b) => b.onclick = () => {
+// tabs: delegated, so tabs added by extensions work too; a tab's panel is #p-<name>
+$("#tabs").onclick = (ev) => {
+  const b = ev.target.closest("button[data-t]");
+  if (!b) return;
   state.tab = b.dataset.t;
   document.querySelectorAll("#tabs button").forEach((x) => x.classList.toggle("on", x === b));
-  ["charts", "table", "summary", "events", "settings"].forEach((t) => $("#p-" + t).hidden = t !== state.tab);
+  document.querySelectorAll("main > .panel").forEach((p) => p.hidden = p.id !== "p-" + state.tab);
+  updateZoomBtn();
   refresh();
-});
+};
+
+// ---------- extensions: optional tabs from separate files (see ext.go) ----------
+const extTabs = {};
+window.mxg = {
+  $, api, post, num, dur, hrs, kwh, pcs, card, state, refresh,
+  // addTab(name, title, panelHTML, load): adds a tab before «Настройки»; load() runs on refresh while it is open
+  addTab(name, title, html, load) {
+    const b = document.createElement("button");
+    b.dataset.t = name; b.textContent = title;
+    $("#tabs").insertBefore(b, $('#tabs button[data-t="settings"]'));
+    const p = document.createElement("div");
+    p.className = "panel"; p.id = "p-" + name; p.hidden = true; p.innerHTML = html;
+    $("main").insertBefore(p, $("#p-settings"));
+    extTabs[name] = load;
+  },
+};
+api("/api/ext").then((list) => (list || []).forEach((src) => {
+  const s = document.createElement("script"); s.src = src; document.body.appendChild(s);
+})).catch(() => {});
 $("#step").onchange = loadTable;
 $("#src").onchange = loadTable;
 $("#aiExport").onclick = () => {
@@ -493,6 +812,7 @@ $("#aiExport").onclick = () => {
 $("#prev").onclick = () => { state.page = Math.max(0, state.page - 1); renderTable(); };
 $("#next").onclick = () => { state.page++; renderTable(); };
 $("#csv").onclick = downloadCSV;
+$("#zoomReset").onclick = resetZoom;
 $("#syncBtn").onclick = async () => { await fetch("/api/sync", { method: "POST", headers: { "X-Mxg": "1" } }); $("#sync").textContent = "синхронизация…"; setTimeout(refresh, 15000); };
 window.addEventListener("resize", () => plots.forEach((p) => p.setSize({ width: p.root.parentElement.clientWidth, height: 220 })));
 setInterval(() => { if ($("#auto").checked) { if (state.range !== "custom") setRange(state.range); refresh(); } }, 60000);

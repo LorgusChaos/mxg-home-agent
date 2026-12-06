@@ -35,6 +35,11 @@ import java.util.UUID;
  * sum of bytes 0..298. Every valid frame is written to files/frame_TT.hex ("time_ms\nHEX\n"), TT = frame type.
  *
  * Control: am startservice -n com.mxg.bmsbridge/.BridgeService [--es mac AA:BB:..] [--es name JK] [--ez rescan true]
+ *   [--ez settings true]                          ask the BMS for its settings frame (0x96 -> frame_01.hex)
+ *   [--ei reg R --ei val V --es id ID]            write register R = V (JK02_32S: AA 55 90 EB R 04 V(LE,4) 0.. sum),
+ *                                                 then re-read the settings; outcome in files/write_ID.txt, the BMS's
+ *                                                 short acknowledgement (register 0xC8) in files/ack.txt.
+ * Which registers and values are allowed is decided by the agent (mxg internal/jkbms/write.go), not here.
  */
 public class BridgeService extends Service {
     static final UUID SVC = UUID.fromString("0000ffe0-0000-1000-8000-00805f9b34fb");
@@ -90,8 +95,47 @@ public class BridgeService extends Service {
                 log("rescan requested");
                 closeGatt();
             }
+            int reg = intent.getIntExtra("reg", -1);
+            String id = intent.getStringExtra("id");
+            if (reg >= 0 && id != null && id.matches("[A-Za-z0-9_-]{1,64}")) {
+                writeRegister(reg, intent.getIntExtra("val", -1), id);
+            } else if (intent.getBooleanExtra("settings", false)) {
+                send(0x96);
+            }
         }
         return START_STICKY;
+    }
+
+    // ---------- settings write ----------
+    private void writeRegister(int reg, int val, String id) {
+        String out = "write_" + id + ".txt";
+        if (gatt == null || wchr == null) {
+            writeFile(out, stamp() + "\nnot connected\n");
+            log("write reg 0x" + Integer.toHexString(reg) + " id " + id + ": not connected");
+            return;
+        }
+        if (reg > 0xff || val < 0) {
+            writeFile(out, stamp() + "\nbad request\n");
+            return;
+        }
+        byte[] f = new byte[20];
+        f[0] = (byte) 0xAA; f[1] = (byte) 0x55; f[2] = (byte) 0x90; f[3] = (byte) 0xEB;
+        f[4] = (byte) reg;
+        f[5] = 4;
+        f[6] = (byte) val; f[7] = (byte) (val >> 8); f[8] = (byte) (val >> 16); f[9] = (byte) (val >> 24);
+        int sum = 0;
+        for (int i = 0; i < 19; i++) sum += f[i] & 0xff;
+        f[19] = (byte) sum;
+        wchr.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
+        wchr.setValue(f);
+        boolean ok = gatt.writeCharacteristic(wchr);
+        log("write reg 0x" + Integer.toHexString(reg) + " = " + val + " id " + id + ": " + (ok ? "sent" : "refused"));
+        writeFile(out, System.currentTimeMillis() + "\n" + (ok ? "sent" : "refused") + "\n");
+        // fresh settings frame, so the agent can see whether the value was taken
+        h.postDelayed(new Runnable() {
+            @Override
+            public void run() { send(0x96); }
+        }, 1500);
     }
 
     // ---------- main loop (every 10 s, on the main thread) ----------
@@ -323,6 +367,15 @@ public class BridgeService extends Service {
 
     // ---------- frames ----------
     private void assemble(byte[] d) {
+        // short acknowledgement of a write: AA 55 90 EB C8 01 status ..
+        if (d.length >= 7 && (d[0] & 0xff) == 0xAA && (d[1] & 0xff) == 0x55 && (d[2] & 0xff) == 0x90 && (d[3] & 0xff) == 0xEB
+                && (d[4] & 0xff) == 0xC8) {
+            StringBuilder hx = new StringBuilder();
+            for (byte b : d) hx.append(String.format(Locale.US, "%02x", b & 0xff));
+            writeFile("ack.txt", System.currentTimeMillis() + "\n" + hx + "\n");
+            log("ack " + hx);
+            return;
+        }
         if (buf.length > 400) buf = new byte[0];
         if (d.length >= 4 && (d[0] & 0xff) == 0x55 && (d[1] & 0xff) == 0xAA && (d[2] & 0xff) == 0xEB && (d[3] & 0xff) == 0x90) {
             buf = new byte[0];

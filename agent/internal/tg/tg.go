@@ -42,6 +42,9 @@ type apiResp struct {
 	} `json:"parameters"`
 }
 
+// MaxRetryWait caps the backoff after network errors (Telegram's own retry_after is honoured as is).
+const MaxRetryWait = 30 * time.Second
+
 // ErrRetryAfter carries Telegram's flood-control wait.
 type ErrRetryAfter struct{ Wait time.Duration }
 
@@ -197,8 +200,11 @@ func NewOutbox(ctx context.Context, c *Client, chatID func() int64, size int) *O
 						break
 					}
 					var ra ErrRetryAfter
-					if errors.As(err, &ra) {
+					flood := errors.As(err, &ra)
+					if flood {
 						wait = ra.Wait
+					} else {
+						c.HTTP.CloseIdleConnections() // don't reuse a connection a Wi-Fi drop killed
 					}
 					if c.Log != nil {
 						c.Log("telegram send failed, retry in %s: %v", wait, err)
@@ -208,8 +214,10 @@ func NewOutbox(ctx context.Context, c *Client, chatID func() int64, size int) *O
 						return
 					case <-time.After(wait):
 					}
-					if wait < 5*time.Minute {
-						wait *= 2
+					if flood {
+						wait = 5 * time.Second
+					} else {
+						wait = min(wait*2, MaxRetryWait)
 					}
 				}
 			}

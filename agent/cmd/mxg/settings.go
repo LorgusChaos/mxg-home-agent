@@ -128,6 +128,9 @@ func (a *agent) runCommand(r *must.Reader, c command) {
 		return
 	}
 	switch c.Op {
+	case "bms_set", "bms_read":
+		go a.runBMSCommand(c) // writes its own result; must not hold the inverter poll
+		return
 	case "read_settings":
 		if _, err := a.readSettings(r); err != nil {
 			res.Error = err.Error()

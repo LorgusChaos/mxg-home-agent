@@ -27,15 +27,17 @@ import (
 
 	_ "golang.org/x/crypto/x509roots/fallback" // Android has no Let's Encrypt/system roots in Go's search paths
 
+	"mxg/internal/coulomb"
 	"mxg/internal/jkbms"
 	"mxg/internal/must"
+	"mxg/internal/replica"
 	"mxg/internal/rules"
 	"mxg/internal/store"
 	"mxg/internal/sys"
 	"mxg/internal/tg"
 )
 
-const version = "0.4.1"
+const version = "0.6.4"
 
 type Config struct {
 	TelegramToken string `json:"telegram_token"`
@@ -43,6 +45,18 @@ type Config struct {
 	PairCode      string `json:"pair_code"`
 	PollSeconds   int    `json:"poll_seconds"`
 	BatteryCells  int    `json:"battery_cells"`
+	// HTTP data channel for the viewer (internal/fileapi); 0 = off. The token is generated on first start.
+	HTTPPort  int    `json:"http_port"`
+	HTTPToken string `json:"http_token"`
+	// copy of the data on a network disk (internal/replica); empty server = off
+	Replica ReplicaConfig `json:"replica"`
+}
+
+type ReplicaConfig struct {
+	replica.SMBConfig
+	ID       string `json:"id"`        // marker of this box's folder; generated on first use
+	EveryMin int    `json:"every_min"` // pass interval, default 5
+	BudgetKB int    `json:"budget_kb"` // bytes per pass, default 4096 KB
 }
 
 type agent struct {
@@ -59,6 +73,8 @@ type agent struct {
 	bms       jkbms.CellInfo // last JK BMS reading
 	bmsTime   time.Time
 	bmsDev    jkbms.DeviceInfo
+	counter   *coulomb.Counter // the agent's own charge counter (guarded by mu)
+	counterAt time.Time        // last save of counter.json
 
 	engMu sync.Mutex // rules engine is used by the poll loop and by /status
 	eng   *rules.Engine
@@ -103,8 +119,14 @@ func randomCode() string {
 	return strconv.FormatInt(n.Int64()+100000, 10)
 }
 
+func randomToken() string {
+	b := make([]byte, 16)
+	rand.Read(b)
+	return fmt.Sprintf("%x", b)
+}
+
 func (a *agent) loadConfig() error {
-	cfg := Config{PollSeconds: 10, BatteryCells: 8}
+	cfg := Config{PollSeconds: 10, BatteryCells: 8, HTTPPort: 8788}
 	b, err := os.ReadFile(a.cfgPath)
 	if err == nil {
 		if err := json.Unmarshal(b, &cfg); err != nil {
@@ -128,6 +150,9 @@ func (a *agent) loadConfig() error {
 	}
 	if cfg.PairCode == "" && cfg.OwnerChatID == 0 {
 		cfg.PairCode = randomCode()
+	}
+	if cfg.HTTPToken == "" {
+		cfg.HTTPToken = randomToken()
 	}
 	a.cfg = cfg
 	return a.saveConfig()
@@ -356,14 +381,17 @@ func (a *agent) botLoop(ctx context.Context) {
 				return
 			}
 			log.Printf("getUpdates: %v (retry in %s)", err, wait)
+			// A Wi-Fi drop leaves dead keep-alive connections; reusing one costs a full
+			// 70 s client timeout, so start the next poll on a fresh connection.
+			a.tgc.HTTP.CloseIdleConnections()
 			select {
 			case <-ctx.Done():
 				return
 			case <-time.After(wait):
 			}
-			if wait < 5*time.Minute {
-				wait *= 2
-			}
+			// Capped at 30 s: the box's Wi-Fi drops for minutes at a time, and a long
+			// backoff delayed replies by up to 5 min after the link was already back.
+			wait = min(wait*2, tg.MaxRetryWait)
 			continue
 		}
 		wait = 5 * time.Second
@@ -582,6 +610,7 @@ func main() {
 		log.Fatalf("config: %v", err)
 	}
 	a.eng = rules.New(rules.Config{Cells: a.cfg.BatteryCells})
+	a.counter = coulomb.New(coulomb.Defaults(), coulomb.Load(filepath.Join(a.dir, "counter.json")))
 	log.Printf("mxg %s start, tz %s, poll %ds, dns %v", version, tz, a.cfg.PollSeconds, sys.DNSServers())
 
 	if n := sys.StopShellWatchdog(); n > 0 {
@@ -608,6 +637,8 @@ func main() {
 	}
 
 	go a.sysLoop(ctx)
+	go a.serveHTTP(ctx)
+	go a.replicaLoop(ctx)
 	a.pollLoop(ctx)
 	log.Printf("mxg stop")
 }
